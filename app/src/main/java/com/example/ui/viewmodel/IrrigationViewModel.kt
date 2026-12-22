@@ -52,7 +52,8 @@ data class IrrigationUiStats(
 class IrrigationViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = AppDatabase.getDatabase(application, viewModelScope)
-    private val repository = IrrigationRepository(database.irrigationDao())
+    val syncManager = com.example.util.SyncManager(application, database.irrigationDao(), viewModelScope)
+    private val repository = IrrigationRepository(database.irrigationDao(), syncManager)
     val locationTracker = LocationTracker(application)
 
     val pumpHouses: StateFlow<List<PumpHouseEntity>> = repository.allPumpHouses
@@ -75,7 +76,6 @@ class IrrigationViewModel(application: Application) : AndroidViewModel(applicati
 
     // ---------- REAL field valve log (not touched by the demo telemetry loop) ----------
     // Synced live between all phones through the Cloudflare sync server (see util/SyncManager).
-    val syncManager = com.example.util.SyncManager(application, database.irrigationDao(), viewModelScope)
     val syncStatus: StateFlow<com.example.util.SyncManager.Status> = syncManager.status
 
     val fieldLogs: StateFlow<List<com.example.data.model.FieldValveLogEntity>> = repository.fieldLogs
@@ -130,7 +130,6 @@ class IrrigationViewModel(application: Application) : AndroidViewModel(applicati
         val s = shift.coerceIn(1, 12)
         viewModelScope.launch {
             repository.setValveShift(tag, s)
-            syncManager.queueShift(tag, s)
         }
     }
 

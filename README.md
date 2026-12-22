@@ -11,9 +11,9 @@ An Android app (Kotlin + Jetpack Compose). It started as a Google AI Studio expo
 
 **Shift planner:** in the Field tab, the valve sheet has a Shift − / + control. It changes the valve's shift (1–12), and the Valves and Schedule screens use that value.
 
-**Live sync (v1.2):** every OPEN/CLOSE, delete and shift change is shared with all phones through a free Cloudflare Worker (`cloud/`).
+**Live sync (v1.3):** field valve logs and user-driven operational changes are shared with all phones through a free Cloudflare Worker (`cloud/`). This includes valve open/close state, shifts, schedule settings, valve structure/map edits, and pump-house layout edits. Simulated sensor and telemetry updates remain local to each phone.
 - **Offline first.** A record is saved on the phone straight away. It is sent when there is signal: "Offline · N waiting" turns into "Live".
-- **Live.** While online, each phone holds a WebSocket connection, so other users' records appear within about a second. After every reconnect the phone also catches up on anything it missed.
+- **Live.** While online, each phone holds a WebSocket connection, so other users' changes appear within about a second. After every reconnect the phone also catches up on anything it missed.
 - **Team key.** One shared key (repo secret `TEAM_KEY`) protects the server. Anyone with the APK and the key can read and write, so keep the APK internal.
 - **Server.** A Cloudflare Worker plus one SQLite Durable Object, which fits the **Workers Free plan** (100k requests/day, 100k row writes/day).
 

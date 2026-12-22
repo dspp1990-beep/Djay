@@ -4,11 +4,15 @@ import android.content.Context
 import com.example.BuildConfig
 import com.example.data.local.IrrigationDao
 import com.example.data.model.FieldValveLogEntity
+import com.example.data.model.PumpHouseEntity
+import com.example.data.model.SubmainValveEntity
+import com.example.data.model.ValveState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,9 +37,9 @@ import java.util.concurrent.TimeUnit
 /**
  * Live multi-user sync with the Cloudflare sync server (cloud/ folder).
  *
- * Offline-first: every OPEN/CLOSE is written to the phone's database first (synced = false) and sent
- * when there is signal. While online, a WebSocket delivers other users' records instantly; after every
- * (re)connect the phone also pulls everything it missed (GET /logs?since=lastSeq).
+ * Offline-first: field logs and operational edits are saved locally and queued until connectivity returns.
+ * While online, a WebSocket delivers other users' changes instantly; after every reconnect the phone
+ * also pulls everything it missed (GET /logs?since=lastSeq).
  */
 class SyncManager(
     context: Context,
@@ -50,6 +54,7 @@ class SyncManager(
         val state: State,
         val onlineUsers: Int = 0,
         val lastSyncAt: Long = 0L,
+        val pendingChanges: Int = 0,
         val message: String? = null
     )
 
@@ -73,6 +78,7 @@ class SyncManager(
     }
 
     private val syncLock = Mutex()
+    private val stateQueueLock = Any()
     private var loopJob: Job? = null
     private var socket: WebSocket? = null
     @Volatile private var configChanged = false
@@ -99,6 +105,7 @@ class SyncManager(
     // ------------------------------------------------------------------ lifecycle
     fun start() {
         if (loopJob?.isActive == true) return
+        updatePendingCount()
         loopJob = scope.launch(Dispatchers.IO) { connectionLoop() }
     }
 
@@ -118,14 +125,162 @@ class SyncManager(
         val pending = JSONObject(prefs.getString("pending_shifts", "{}") ?: "{}")
         pending.put(tag, shift)
         prefs.edit().putString("pending_shifts", pending.toString()).apply()
+        updatePendingCount()
         requestSync()
+    }
+
+    fun queueValveState(tag: String) {
+        scope.launch(Dispatchers.IO) {
+            val valve = dao.getValveByTag(tag).firstOrNull() ?: return@launch
+            queueState("valve", tag, valveStatePayload(valve))
+        }
+    }
+
+    fun queueValveStates(systemId: String, shiftNumber: Int? = null) {
+        scope.launch(Dispatchers.IO) {
+            val valves = dao.getValvesForSystem(systemId).firstOrNull().orEmpty()
+                .filter { shiftNumber == null || it.shiftNumber == shiftNumber }
+            valves.forEach { valve ->
+                queueState("valve", valve.tag, valveStatePayload(valve), request = false)
+            }
+            if (valves.isNotEmpty()) requestSync()
+        }
+    }
+
+    fun queueAllValveStates() {
+        scope.launch(Dispatchers.IO) {
+            val valves = dao.getAllValves().firstOrNull().orEmpty()
+            valves.forEach { valve ->
+                queueState("valve", valve.tag, valveStatePayload(valve), request = false)
+            }
+            if (valves.isNotEmpty()) requestSync()
+        }
+    }
+
+    fun queuePumpHouseState(id: String) {
+        scope.launch(Dispatchers.IO) {
+            val house = dao.getPumpHouseById(id).firstOrNull() ?: return@launch
+            queueState(
+                "pump_house",
+                id,
+                JSONObject()
+                    .put("name", house.name)
+                    .put("zoneName", house.zoneName)
+                    .put("siteLocation", house.siteLocation)
+                    .put("latitude", house.latitude)
+                    .put("longitude", house.longitude)
+                    .put("dimensions", house.dimensions)
+                    .put("waterStorageDimensions", house.waterStorageDimensions)
+                    .put("sedimentationTankDimensions", house.sedimentationTankDimensions)
+                    .put("fertigationTankCapacityM3", house.fertigationTankCapacityM3)
+                    .put("totalAreaHa", house.totalAreaHa)
+                    .put("totalSystemsCount", house.totalSystemsCount)
+                    .put("ratedDischargeM3Hr", house.ratedDischargeM3Hr)
+            )
+        }
+    }
+
+    private fun valveStatePayload(valve: com.example.data.model.SubmainValveEntity) = JSONObject()
+        .put("systemId", valve.systemId)
+        .put("pumpHouseId", valve.pumpHouseId)
+        .put("zoneName", valve.zoneName)
+        .put("submainNumber", valve.submainNumber)
+        .put("shiftNumber", valve.shiftNumber)
+        .put("areaHa", valve.areaHa)
+        .put("designFlowLps", valve.designFlowLps)
+        .put("actualFlowLps", valve.actualFlowLps)
+        .put("submainLengthM", valve.submainLengthM)
+        .put("pipeDiameterMm", valve.pipeDiameterMm)
+        .put("isControlValveOpen", valve.isControlValveOpen)
+        .put("isFlushValveOpen", valve.isFlushValveOpen)
+        .put("valveState", valve.valveState.name)
+        .put("hasAlert", valve.hasAlert)
+        .put("alertMessage", valve.alertMessage)
+        .put("latitude", valve.latitude)
+        .put("longitude", valve.longitude)
+        .put("lastStateChangedTimestamp", valve.lastStateChangedTimestamp)
+
+    fun queueSystemState(systemId: String) {
+        scope.launch(Dispatchers.IO) {
+            val system = dao.getSystemById(systemId).firstOrNull() ?: return@launch
+            queueState(
+                "system",
+                systemId,
+                JSONObject()
+                    .put("activeShift", system.activeShift)
+                    .put("isAutoSequenceRunning", system.isAutoSequenceRunning)
+                    .put("shiftElapsedMinutes", system.shiftElapsedMinutes)
+            )
+        }
+    }
+
+    fun queueScheduleState(systemId: String) {
+        scope.launch(Dispatchers.IO) {
+            val config = dao.getScheduleConfig(systemId).firstOrNull() ?: return@launch
+            queueState(
+                "schedule",
+                systemId,
+                JSONObject()
+                    .put("autoAdvanceEnabled", config.autoAdvanceEnabled)
+                    .put("shiftDurationMinutes", config.shiftDurationMinutes)
+                    .put("cycleActive", config.cycleActive)
+                    .put("currentShift", config.currentShift)
+                    .put("autoMoistureTriggerEnabled", config.autoMoistureTriggerEnabled)
+                    .put("moistureTriggerThresholdPct", config.moistureTriggerThresholdPct)
+                    .put("maxShiftsPerCycle", config.maxShiftsPerCycle)
+                    .put("cycleStartDate", config.cycleStartDate)
+                    .put("nextShiftScheduledTime", config.nextShiftScheduledTime)
+            )
+        }
+    }
+
+    private fun queueState(kind: String, key: String, payload: JSONObject, request: Boolean = true) {
+        queueState(kind, key, payload, deleted = false, request = request)
+    }
+
+    fun queueDeletedState(kind: String, key: String) {
+        queueState(kind, key, JSONObject(), deleted = true)
+    }
+
+    private fun queueState(
+        kind: String,
+        key: String,
+        payload: JSONObject,
+        deleted: Boolean,
+        request: Boolean = true
+    ) {
+        synchronized(stateQueueLock) {
+            val pending = JSONObject(prefs.getString("pending_state", "{}") ?: "{}")
+            val id = "$kind:$key"
+            pending.put(
+                id,
+                JSONObject()
+                    .put("uuid", UUID.randomUUID().toString())
+                    .put("kind", kind)
+                    .put("key", key)
+                    .put("payload", payload)
+                    .put("deleted", deleted)
+            )
+            prefs.edit().putString("pending_state", pending.toString()).apply()
+        }
+        updatePendingCount()
+        if (request) requestSync()
+    }
+
+    private fun updatePendingCount() {
+        val shifts = JSONObject(prefs.getString("pending_shifts", "{}") ?: "{}").length()
+        val changes = JSONObject(prefs.getString("pending_state", "{}") ?: "{}").length()
+        _status.value = _status.value.copy(pendingChanges = shifts + changes)
     }
 
     private suspend fun connectionLoop() {
         var backoffMs = 3_000L
         while (scope.isActive) {
             if (!isConfigured()) {
-                _status.value = Status(State.NOT_CONFIGURED, message = "Enter server address and team key")
+                _status.value = _status.value.copy(
+                    state = State.NOT_CONFIGURED,
+                    message = "Enter server address and team key"
+                )
                 delay(3_000); continue
             }
             configChanged = false
@@ -156,7 +311,7 @@ class SyncManager(
             }
             socket = null
             if (code == 401) {
-                _status.value = Status(State.AUTH_FAILED, message = "Wrong team key")
+                _status.value = _status.value.copy(state = State.AUTH_FAILED, message = "Wrong team key")
                 while (scope.isActive && !configChanged) delay(2_000)
                 continue
             }
@@ -168,7 +323,7 @@ class SyncManager(
     }
 
     // ------------------------------------------------------------------ sync
-    /** Push queued local records + shift changes, then pull everything newer than lastSeq. */
+    /** Push queued local changes, then pull everything newer than lastSeq. */
     suspend fun syncNow() = syncLock.withLock {
         if (!isConfigured()) return@withLock
         // 1) push unsent valve records (incl. deletes)
@@ -193,6 +348,33 @@ class SyncManager(
             val left = JSONObject(prefs.getString("pending_shifts", "{}") ?: "{}")
             sent.forEach { left.remove(it) }
             prefs.edit().putString("pending_shifts", left.toString()).apply()
+            updatePendingCount()
+        }
+        // 2b) push queued operational state changes
+        val stateChanges = JSONObject(prefs.getString("pending_state", "{}") ?: "{}")
+        if (stateChanges.length() > 0) {
+            val body = JSONArray()
+            val sentIds = mutableListOf<Pair<String, String>>()
+            stateChanges.keys().forEach { id ->
+                val change = stateChanges.getJSONObject(id)
+                body.put(change)
+                sentIds += id to change.getString("uuid")
+            }
+            val res = post("/state", body.toString()) ?: return@withLock
+            val stored = res.optJSONArray("stored") ?: JSONArray()
+            val accepted = (0 until stored.length()).mapNotNull { i ->
+                stored.optJSONObject(i)?.optString("uuid")?.takeIf { it.isNotBlank() }
+            }.toSet()
+            if (accepted.isNotEmpty()) {
+                synchronized(stateQueueLock) {
+                    val left = JSONObject(prefs.getString("pending_state", "{}") ?: "{}")
+                    sentIds.filter { it.second in accepted }.forEach { (id, uuid) ->
+                        if (left.optJSONObject(id)?.optString("uuid") == uuid) left.remove(id)
+                    }
+                    prefs.edit().putString("pending_state", left.toString()).apply()
+                }
+                updatePendingCount()
+            }
         }
         // 3) pull what this phone missed
         var guard = 0
@@ -220,7 +402,118 @@ class SyncManager(
                 val shift = m.optInt("shift", 0)
                 if (tag.isNotEmpty() && shift in 1..12) dao.setValveShift(tag, shift)
             }
+            "state" -> applyState(m)
             "presence" -> _status.value = _status.value.copy(onlineUsers = m.optInt("online", 0))
+        }
+    }
+
+    private suspend fun applyState(message: JSONObject) {
+        val kind = message.optString("kind")
+        val key = message.optString("key")
+        if (key.isBlank()) return
+        val pending = JSONObject(prefs.getString("pending_state", "{}") ?: "{}")
+        if (pending.has("$kind:$key")) return
+        if (message.optBoolean("deleted", false)) {
+            when (kind) {
+                "valve" -> dao.deleteValveByTag(key)
+                "pump_house" -> dao.deletePumpHouse(key)
+            }
+            return
+        }
+        val payload = message.optJSONObject("payload") ?: return
+        when (kind) {
+            "valve" -> {
+                val current = dao.getValveByTag(key).firstOrNull()
+                val stateName = payload.optString("valveState", current?.valveState?.name ?: ValveState.CLOSED.name)
+                val state = ValveState.values().firstOrNull { it.name == stateName } ?: current?.valveState ?: ValveState.CLOSED
+                val valve = current ?: SubmainValveEntity(
+                    tag = key,
+                    systemId = payload.optString("systemId"),
+                    pumpHouseId = payload.optString("pumpHouseId"),
+                    zoneName = payload.optString("zoneName"),
+                    submainNumber = payload.optInt("submainNumber"),
+                    shiftNumber = payload.optInt("shiftNumber", 1),
+                    areaHa = payload.optDouble("areaHa"),
+                    designFlowLps = payload.optDouble("designFlowLps"),
+                    actualFlowLps = payload.optDouble("actualFlowLps"),
+                    submainLengthM = payload.optDouble("submainLengthM")
+                )
+                dao.insertValve(
+                    valve.copy(
+                        shiftNumber = payload.optInt("shiftNumber", valve.shiftNumber),
+                        systemId = payload.optString("systemId", valve.systemId),
+                        pumpHouseId = payload.optString("pumpHouseId", valve.pumpHouseId),
+                        zoneName = payload.optString("zoneName", valve.zoneName),
+                        submainNumber = payload.optInt("submainNumber", valve.submainNumber),
+                        areaHa = payload.optDouble("areaHa", valve.areaHa),
+                        designFlowLps = payload.optDouble("designFlowLps", valve.designFlowLps),
+                        actualFlowLps = payload.optDouble("actualFlowLps", valve.actualFlowLps),
+                        submainLengthM = payload.optDouble("submainLengthM", valve.submainLengthM),
+                        pipeDiameterMm = payload.optInt("pipeDiameterMm", valve.pipeDiameterMm),
+                        isControlValveOpen = payload.optBoolean("isControlValveOpen", valve.isControlValveOpen),
+                        isFlushValveOpen = payload.optBoolean("isFlushValveOpen", valve.isFlushValveOpen),
+                        valveState = state,
+                        hasAlert = payload.optBoolean("hasAlert", valve.hasAlert),
+                        alertMessage = payload.optString("alertMessage", valve.alertMessage),
+                        latitude = payload.optDouble("latitude", valve.latitude),
+                        longitude = payload.optDouble("longitude", valve.longitude),
+                        lastStateChangedTimestamp = payload.optLong("lastStateChangedTimestamp", valve.lastStateChangedTimestamp)
+                    )
+                )
+            }
+            "system" -> {
+                val system = dao.getSystemById(key).firstOrNull() ?: return
+                dao.updateSystem(
+                    system.copy(
+                        activeShift = payload.optInt("activeShift", system.activeShift),
+                        isAutoSequenceRunning = payload.optBoolean("isAutoSequenceRunning", system.isAutoSequenceRunning),
+                        shiftElapsedMinutes = payload.optInt("shiftElapsedMinutes", system.shiftElapsedMinutes)
+                    )
+                )
+            }
+            "schedule" -> {
+                val config = dao.getScheduleConfig(key).firstOrNull() ?: return
+                dao.updateScheduleConfig(
+                    config.copy(
+                        autoAdvanceEnabled = payload.optBoolean("autoAdvanceEnabled", config.autoAdvanceEnabled),
+                        shiftDurationMinutes = payload.optInt("shiftDurationMinutes", config.shiftDurationMinutes),
+                        cycleActive = payload.optBoolean("cycleActive", config.cycleActive),
+                        currentShift = payload.optInt("currentShift", config.currentShift),
+                        autoMoistureTriggerEnabled = payload.optBoolean("autoMoistureTriggerEnabled", config.autoMoistureTriggerEnabled),
+                        moistureTriggerThresholdPct = payload.optDouble("moistureTriggerThresholdPct", config.moistureTriggerThresholdPct.toDouble()).toFloat(),
+                        maxShiftsPerCycle = payload.optInt("maxShiftsPerCycle", config.maxShiftsPerCycle),
+                        cycleStartDate = payload.optLong("cycleStartDate", config.cycleStartDate),
+                        nextShiftScheduledTime = payload.optLong("nextShiftScheduledTime", config.nextShiftScheduledTime)
+                    )
+                )
+            }
+            "pump_house" -> {
+                val current = dao.getPumpHouseById(key).firstOrNull()
+                val house = current ?: PumpHouseEntity(
+                    id = key,
+                    name = payload.optString("name"),
+                    zoneName = payload.optString("zoneName"),
+                    siteLocation = payload.optString("siteLocation"),
+                    latitude = payload.optDouble("latitude"),
+                    longitude = payload.optDouble("longitude")
+                )
+                dao.insertPumpHouse(
+                    house.copy(
+                        name = payload.optString("name", house.name),
+                        zoneName = payload.optString("zoneName", house.zoneName),
+                        siteLocation = payload.optString("siteLocation", house.siteLocation),
+                        latitude = payload.optDouble("latitude", house.latitude),
+                        longitude = payload.optDouble("longitude", house.longitude),
+                        dimensions = payload.optString("dimensions", house.dimensions),
+                        waterStorageDimensions = payload.optString("waterStorageDimensions", house.waterStorageDimensions),
+                        sedimentationTankDimensions = payload.optString("sedimentationTankDimensions", house.sedimentationTankDimensions),
+                        fertigationTankCapacityM3 = payload.optDouble("fertigationTankCapacityM3", house.fertigationTankCapacityM3),
+                        totalAreaHa = payload.optDouble("totalAreaHa", house.totalAreaHa),
+                        totalSystemsCount = payload.optInt("totalSystemsCount", house.totalSystemsCount),
+                        ratedDischargeM3Hr = payload.optDouble("ratedDischargeM3Hr", house.ratedDischargeM3Hr)
+                    )
+                )
+            }
         }
     }
 
@@ -229,7 +522,7 @@ class SyncManager(
         val req = Request.Builder().url(serverUrl() + path).header("X-Team-Key", teamKey())
             .post(body.toRequestBody(jsonType)).build()
         http.newCall(req).execute().use { r ->
-            if (r.code == 401) _status.value = Status(State.AUTH_FAILED, message = "Wrong team key")
+            if (r.code == 401) _status.value = _status.value.copy(state = State.AUTH_FAILED, message = "Wrong team key")
             if (!r.isSuccessful) null else JSONObject(r.body?.string() ?: "{}")
         }
     }.getOrNull()
@@ -237,7 +530,7 @@ class SyncManager(
     private fun get(path: String): JSONObject? = runCatching {
         val req = Request.Builder().url(serverUrl() + path).header("X-Team-Key", teamKey()).get().build()
         http.newCall(req).execute().use { r ->
-            if (r.code == 401) _status.value = Status(State.AUTH_FAILED, message = "Wrong team key")
+            if (r.code == 401) _status.value = _status.value.copy(state = State.AUTH_FAILED, message = "Wrong team key")
             if (!r.isSuccessful) null else JSONObject(r.body?.string() ?: "{}")
         }
     }.getOrNull()

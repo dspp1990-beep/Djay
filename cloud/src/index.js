@@ -1,8 +1,8 @@
 // Smart Irrigation – live sync server (Cloudflare Worker + one SQLite-backed Durable Object).
 //
 // Every phone keeps its own local copy and works offline. When online it:
-//   * opens a WebSocket to /ws  -> receives every new valve record / shift change instantly
-//   * POSTs its unsent records to /logs (idempotent by uuid)
+//   * opens a WebSocket to /ws -> receives field logs and app-state changes instantly
+//   * POSTs unsent field logs and operational changes to the Worker
 //   * GETs /logs?since=<seq> after (re)connecting to catch up on anything it missed
 //
 // Auth: one shared team key (Worker secret TEAM_KEY), sent as header "X-Team-Key" or ?key= for the WebSocket.
@@ -60,6 +60,15 @@ export class SyncRoom extends DurableObject {
       seq      INTEGER NOT NULL,
       operator TEXT,
       updated  INTEGER NOT NULL
+    )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS app_state (
+      seq      INTEGER PRIMARY KEY,
+      uuid     TEXT UNIQUE NOT NULL,
+      kind     TEXT NOT NULL,
+      key      TEXT NOT NULL,
+      payload  TEXT NOT NULL,
+      deleted  INTEGER NOT NULL DEFAULT 0,
+      received INTEGER NOT NULL
     )`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)`);
   }
@@ -133,7 +142,9 @@ export class SyncRoom extends DurableObject {
     const logs = this.sql.exec(`SELECT * FROM valve_log WHERE seq > ? ORDER BY seq LIMIT ?`, since, limit).toArray().map((r) => this.rowToEvent(r));
     const shifts = this.sql.exec(`SELECT tag, shift, seq, operator FROM valve_shift WHERE seq > ? ORDER BY seq LIMIT ?`, since, limit)
       .toArray().map((r) => ({ type: "shift", seq: r.seq, tag: r.tag, shift: r.shift, operator: r.operator }));
-    const events = logs.concat(shifts).sort((a, b) => a.seq - b.seq).slice(0, limit);
+    const state = this.sql.exec(`SELECT seq, uuid, kind, key, payload, deleted FROM app_state WHERE seq > ? ORDER BY seq LIMIT ?`, since, limit)
+      .toArray().map((r) => ({ type: "state", seq: r.seq, uuid: r.uuid, kind: r.kind, key: r.key, payload: JSON.parse(r.payload), deleted: r.deleted === 1 }));
+    const events = logs.concat(shifts, state).sort((a, b) => a.seq - b.seq).slice(0, limit);
     const row = this.sql.exec(`SELECT v FROM meta WHERE k='seq'`).toArray()[0];
     const latest = row ? row.v : 0;
     const upTo = events.length ? events[events.length - 1].seq : latest;
@@ -182,6 +193,35 @@ export class SyncRoom extends DurableObject {
       return json(ev);
     }
 
+    if (url.pathname === "/state" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch (_) { return json({ error: "Invalid JSON" }, 400); }
+      const items = Array.isArray(body) ? body : [body];
+      if (items.length > 500) return json({ error: "Max 500 changes per request" }, 413);
+      const stored = [];
+      const acceptedKinds = new Set(["valve", "system", "schedule", "pump_house"]);
+      for (const item of items) {
+        if (!item || typeof item.uuid !== "string" || !item.uuid || !acceptedKinds.has(item.kind) ||
+            typeof item.key !== "string" || !item.key || (!item.deleted && (!item.payload || typeof item.payload !== "object")) ||
+            Array.isArray(item.payload)) continue;
+        const existing = this.sql.exec(`SELECT seq, uuid, kind, key, payload FROM app_state WHERE uuid=?`, item.uuid).toArray()[0];
+        if (existing) {
+          stored.push({ uuid: existing.uuid, seq: existing.seq });
+          continue;
+        }
+        const seq = this.nextSeq();
+        const payload = JSON.stringify(item.deleted ? {} : item.payload);
+        this.sql.exec(
+          `INSERT INTO app_state (seq, uuid, kind, key, payload, deleted, received) VALUES (?,?,?,?,?,?,?)`,
+          seq, item.uuid, item.kind, item.key, payload, item.deleted ? 1 : 0, Date.now()
+        );
+        const event = { type: "state", seq, uuid: item.uuid, kind: item.kind, key: item.key, payload: JSON.parse(payload), deleted: Boolean(item.deleted) };
+        stored.push({ uuid: item.uuid, seq });
+        this.broadcast(event);
+      }
+      return json({ stored });
+    }
+
     if (url.pathname === "/stats" && request.method === "GET") {
       const c = this.sql.exec(`SELECT COUNT(*) AS n FROM valve_log WHERE deleted=0`).toArray()[0].n;
       return json({ records: c, online: this.ctx.getWebSockets().length });
@@ -190,7 +230,7 @@ export class SyncRoom extends DurableObject {
     return json({ error: "Not found" }, 404);
   }
 
-  // Phones may also send records over the socket: {"type":"log", ...} or {"type":"shift", ...}; "ping" keeps alive.
+  // Phones may also send records over the socket; "ping" keeps alive.
   async webSocketMessage(ws, message) {
     let m;
     try { m = JSON.parse(typeof message === "string" ? message : new TextDecoder().decode(message)); } catch (_) { return; }

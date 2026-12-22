@@ -8,13 +8,17 @@ import com.example.data.model.PumpHouseEntity
 import com.example.data.model.ScheduleConfigEntity
 import com.example.data.model.SubmainValveEntity
 import com.example.data.model.ValveState
+import com.example.util.SyncManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
-class IrrigationRepository(private val dao: IrrigationDao) {
+class IrrigationRepository(
+    private val dao: IrrigationDao,
+    private val syncManager: SyncManager
+) {
 
     val allPumpHouses: Flow<List<PumpHouseEntity>> = dao.getAllPumpHouses()
     val allSystems: Flow<List<IrrigationSystemEntity>> = dao.getAllSystems()
@@ -42,7 +46,11 @@ class IrrigationRepository(private val dao: IrrigationDao) {
     /** Soft delete: kept as a tombstone until the server has it, so the delete reaches every phone. */
     suspend fun deleteFieldLog(uuid: String) = dao.markFieldLogDeleted(uuid)
 
-    suspend fun setValveShift(tag: String, shift: Int) = dao.setValveShift(tag, shift)
+    suspend fun setValveShift(tag: String, shift: Int) {
+        dao.setValveShift(tag, shift)
+        syncManager.queueShift(tag, shift)
+        syncManager.queueValveState(tag)
+    }
 
     suspend fun toggleControlValve(tag: String, open: Boolean) {
         val valve = dao.getValveByTag(tag).firstOrNull() ?: return
@@ -61,6 +69,7 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 sectionalFlowLps = if (open) valve.designFlowLps else 0.0
             )
         )
+        syncManager.queueValveState(tag)
     }
 
     suspend fun toggleFlushValve(tag: String, open: Boolean) {
@@ -80,6 +89,7 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 sectionalFlowLps = 0.0
             )
         )
+        syncManager.queueValveState(tag)
     }
 
     suspend fun switchShift(systemId: String, newShift: Int) {
@@ -121,6 +131,9 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 sectionalFlowLps = system.targetDischargeLps
             )
         )
+        syncManager.queueValveStates(systemId)
+        syncManager.queueSystemState(systemId)
+        syncManager.queueScheduleState(systemId)
     }
 
     suspend fun setShiftValves(systemId: String, shiftNumber: Int, open: Boolean) {
@@ -138,6 +151,7 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 )
             )
         }
+        syncManager.queueValveStates(systemId, shiftNumber)
     }
 
     suspend fun emergencyShutoff() {
@@ -152,10 +166,12 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 sectionalFlowLps = 0.0
             )
         )
+        syncManager.queueAllValveStates()
     }
 
     suspend fun updateScheduleConfig(config: ScheduleConfigEntity) {
         dao.updateScheduleConfig(config)
+        syncManager.queueScheduleState(config.systemId)
     }
 
     suspend fun updateSystemAutoSequence(systemId: String, isRunning: Boolean) {
@@ -170,11 +186,13 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 details = "Automated shift progression ${if (isRunning) "resumed" else "paused"} for ${system.name}"
             )
         )
+        syncManager.queueSystemState(systemId)
     }
 
     suspend fun saveValve(valve: SubmainValveEntity, oldTag: String? = null) {
         if (oldTag != null && oldTag != valve.tag) {
             dao.deleteValveByTag(oldTag)
+            syncManager.queueDeletedState("valve", oldTag)
         }
         dao.insertValve(valve)
         dao.insertLog(
@@ -187,6 +205,7 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 sectionalFlowLps = if (valve.isControlValveOpen) valve.actualFlowLps else 0.0
             )
         )
+        syncManager.queueValveState(valve.tag)
     }
 
     suspend fun deleteValve(tag: String) {
@@ -202,6 +221,7 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 sectionalFlowLps = 0.0
             )
         )
+        syncManager.queueDeletedState("valve", tag)
     }
 
     suspend fun updateValveLocation(tag: String, lat: Double, lng: Double) {
@@ -216,6 +236,7 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 sectionalFlowLps = 0.0
             )
         )
+        syncManager.queueValveState(tag)
     }
 
     suspend fun savePumpHouse(pumpHouse: PumpHouseEntity) {
@@ -230,6 +251,7 @@ class IrrigationRepository(private val dao: IrrigationDao) {
                 sectionalFlowLps = 0.0
             )
         )
+        syncManager.queuePumpHouseState(pumpHouse.id)
     }
 
     suspend fun simulateTelemetryTick() = withContext(Dispatchers.IO) {

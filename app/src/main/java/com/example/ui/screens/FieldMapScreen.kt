@@ -595,7 +595,8 @@ fun FieldMapScreen(viewModel: IrrigationViewModel) {
                         },
                         style = MaterialTheme.typography.bodyMedium
                     )
-                    if (unsynced > 0) Text("$unsynced record(s) waiting to be sent", color = Color(0xFFE65100))
+                    val waiting = unsynced + syncStatus.pendingChanges
+                    if (waiting > 0) Text("$waiting change(s) waiting to be sent", color = Color(0xFFE65100))
                     OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("Server address") },
                         placeholder = { Text("https://smart-irrigation-sync.<name>.workers.dev") }, singleLine = true)
                     OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("Team key") }, singleLine = true)
